@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <unordered_map>
+#include <random>
+#include <iostream>
 #include "core/core.h"
 #include "env/env.h"
 
@@ -44,15 +46,15 @@ struct nn {
     float epsilon = 1e-8;
     int t = 0;
 
-    Tensor forward(Tensor& x) {
-        Tensor z1 = w1 * x + b1;
+    std::pair<Tensor, graph> forward(Tensor& x) {
+        Tensor z1 = matmul_without_c(w1, x, 1) + b1;
         Tensor a1 = ReLU(z1);
 
-        Tensor z2 = w2 * a1 +b2;
+        Tensor z2 = matmul_without_c(w2, a1, 1) +b2;
         Tensor a2 = ReLU(z2);
 
-        Tensor y = w3 * a2 + b3;
-        return y; //(x, z1, a1, z2, a2)
+        Tensor y = matmul_without_c(w3, a2, 1) + b3;
+        return {y, graph{x, z1, a1, z2, a2}};
     }
 
     void backprop(float prediction, float target, graph g) {
@@ -68,20 +70,34 @@ struct nn {
         Tensor dz2 = da2 * z2RB;
 
         Tensor a1T = g.a1.transpose();
-        Tensor dw2 = dz2 * a1T;
+        Tensor dw2 = matmul_without_c(dz2, a1T, 1);
 
         Tensor db2 = dz2.view(dz2.shape, dz2.strides);
 
-
-        Tensor da1 = w2.transpose() * dz2;
+        Tensor w2T = w2.transpose();
+        Tensor da1 = matmul_without_c(w2T, dz2, 1);
 
         Tensor z1RB = ReLU_backward(g.z1);
         Tensor dz1 = da1 * z1RB;
 
         Tensor xT = g.x.transpose();
-        Tensor dw1 = dz1 * xT;
+        Tensor dw1 = matmul_without_c(dz1, xT, 1);
 
         Tensor db1 = dz1.view(dz1.shape, dz1.strides);
+
+        dw1 *= lr;
+        db1 *= lr;
+        dw2 *= lr;
+        db2 *= lr;
+        dw3 *= lr;
+        db3 *= lr;
+
+        w1 -= dw1;
+        b1 -= db1;
+        w2 -= dw2;
+        b2 -= db2;
+        w3 -= dw3;
+        b3 -= db3;
 
 
 
@@ -114,25 +130,36 @@ struct nn {
 
 
 int main() {
-    Tensor A = Tensor::randint(1, 9, {32, 32});
-    std::cout<<A<<"\n\n\n\n\n\n";
-    Tensor B = Tensor::randint(1, 9, {32, 32});
-    Tensor C = A * B;
-    std::cout<<C;
-    // Tensor y = x.permute({1,0,2});
-    //
-    // // std::cout<<"mem: ";
-    // // for (int el = 0; el < x.numel; el++) {
-    // //     std::cout<<x.data()[el]<<", ";
-    // // }
-    // std::cout<<"\n"<<y<<"\n\n\n";
-    // // std::cout<<"y strides: ";
-    // // for (int dim = 0; dim < y.ndim; dim++) {
-    // //     std::cout<<y.strides[dim]<<", ";
-    // // }
-    //
-    // Tensor z = y[1][1];
-    // std::cout<<z<<"       "<<z.is_contiguous();
+    nn net;
 
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> dist(-9, 9);
+
+    for (int iter = 0; iter < 30000; iter++) {
+        int in1 = dist(rng);
+        int in2 = dist(rng);
+
+        Tensor x = Tensor::tensor(std::vector<float>{in1 / 10.0f, in2 / 10.0f}, {2, 1}, GPU);
+        float target = in1 * in2 / 100.0f;
+
+        auto [y, g] = net.forward(x);
+        float pred = y.item();
+        net.backprop(pred, target, g);
+
+        if (iter % 1000 == 0) {
+            float loss = (target - pred) * (target - pred);
+            std::cout << "iter " << iter << ", loss " << loss << "\n";
+        }
+    }
+
+    for (int i = 0; i < 10; i++) {
+        int num1, num2;
+        std::cout << "num1: "; std::cin >> num1;
+        std::cout << "num2: "; std::cin >> num2;
+
+        Tensor x = Tensor::tensor(std::vector<float>{num1 / 10.0f, num2 / 10.0f}, {2, 1}, GPU);
+        auto [y, g] = net.forward(x);
+        std::cout << y * 100.0f << "\n";
+    }
     return 0;
 }

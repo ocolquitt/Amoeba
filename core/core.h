@@ -19,7 +19,9 @@ void copy_to_device(T* device_pointer, const T* host_data, int size);
 
 
 
-Tensor matmul(Tensor& A, Tensor& B);
+Tensor matmul(Tensor& A, Tensor& B, Tensor& C, float alpha, float beta);
+Tensor matmul_without_c(Tensor& A, Tensor& B, float alpha);
+
 Tensor elementwise_multiply(Tensor& A, Tensor& B);
 Tensor scalar_multiply(Tensor& A, float scalar);
 
@@ -38,6 +40,7 @@ Tensor sqrt(Tensor& A);
 void scalar_multiply_(Tensor& A, float scalar);
 void scalar_add_(Tensor& A, float scalar);
 void scalar_subtract_(Tensor& A, float scalar);
+void tensor_subtract_(Tensor& A, Tensor& B);
 
 Tensor ReLU(Tensor& A);
 Tensor ReLU_backward(Tensor& Out);
@@ -49,7 +52,7 @@ void print(Tensor& x);
 
 struct BroadcastSet;
 
-BroadcastSet broadcast(Tensor& A, Tensor& B, int skip_for_matmul = 0);
+BroadcastSet broadcast(Tensor& A, Tensor& B, bool skip_for_matmul = false);
 
 
 template<size_t cur_dim, typename T>
@@ -198,6 +201,7 @@ struct Tensor {
     void operator*=(float scalar);
     void operator+=(float scalar);
     void operator-=(float scalar);
+    void operator-=(Tensor& other);
 
 
     Tensor(const Tensor&) = default;

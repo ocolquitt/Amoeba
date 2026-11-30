@@ -22,7 +22,7 @@ inline void pad_ones(int ndim, int current_dim,
 //      the BroadcastSet struct has to be in core.h so that its fields are available to kernels (i.e, cuda/*)
 //  -  =  ==  ===  <=>  ===  ==  =  -  >  ->  ->>  >>  >>>  <<<  <<  <<-  <-  <  -  =  ==  ===  <=>  ===  ==  =  -
 
-BroadcastSet broadcast(Tensor& A, Tensor& B, int skip_for_matmul) {
+BroadcastSet broadcast(Tensor& A, Tensor& B, bool skip_for_matmul) {
     int ndim = std::max(A.ndim, B.ndim);
     std::vector<size_t> a_shapeview = A.shape;
     std::vector<size_t> a_stridesview = A.strides;
@@ -33,8 +33,7 @@ BroadcastSet broadcast(Tensor& A, Tensor& B, int skip_for_matmul) {
     pad_ones(ndim, B.ndim, b_shapeview, b_stridesview);
 
 
-
-    // check from right to left (skips first two for matmul)
+    // check from right to left (skips last two for matmul)
     for (int i = (ndim-1)-(2*skip_for_matmul); i >= 0; i--) {
         if (a_shapeview[i] == b_shapeview[i]) {
         } else if (a_shapeview[i] == 1) {

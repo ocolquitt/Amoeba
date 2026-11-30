@@ -2,7 +2,6 @@
 #include <vector>
 #include <numeric>
 #include <stdexcept>
-#include <c++/16/cassert>
 
 #include "../core.h"
 #include "shared.cuh"
@@ -11,189 +10,217 @@ inline uint CEIL_DIV(uint x, uint y) {
     return (x + y - 1) / y;
 }
 
-template<typename T>
-__global__ void matmul_lmao_gpu(T* A, T* B, T* C, int M, int K, int N, int A0_stride,int B0_stride) {
-    // A:(M,K)   B:(K,N)   Out:(M,N)
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
+constexpr int MAX_BATCH_DIMS = 4;
+constexpr int TILE = 32;
 
-    if (row < M && col < N) {
-        // compute dot product of one row of A times one column of B. each thread will compute one element of C.
-        T sum = 0;
-        for (int i = 0; i < K; i++) { // for each elem in K, (column number for A, row number for B)
-            sum += A[row * A0_stride + i] * B[i * B0_stride + col]; // K and N are equal to respective strides
+struct params {
+    // A:(..., M, K)  B:(..., K, N)  C:(..., M, N)  Out:(..., M, N)
+    const float* A;
+    const float* B;
+    const float* C;
+    float* Out;
+
+    // strides
+    int64_t a_rowstride, a_colstride;
+    int64_t b_rowstride, b_colstride;
+    int64_t c_rowstride, c_colstride;
+    int64_t out_rowstride, out_colstride;
+
+    // strides along batch dimensions
+    int64_t a_batchstride[MAX_BATCH_DIMS];
+    int64_t b_batchstride[MAX_BATCH_DIMS];
+    int64_t c_batchstride[MAX_BATCH_DIMS];
+    int64_t out_batchstride[MAX_BATCH_DIMS];
+
+    int64_t out_batchshape[MAX_BATCH_DIMS];
+    int batch_ndim;
+
+    int64_t M, N, K;
+
+    // GEMM scalars
+    float alpha;
+    float beta;
+    bool use_C;
+};
+
+
+__global__ void ndim_varshape_varstrides_general_matmul_gpu(params p) {
+    // determines which batch slice thread will op on.
+    // only blockIdx.z varies across batches so compute batch offsets once per block and store in SMEM
+    __shared__ int64_t sA_batch_offset;
+    __shared__ int64_t sB_batch_offset;
+    __shared__ int64_t sC_batch_offset;
+    __shared__ int64_t sOut_batch_offset;
+    // first thread computes offsets
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+        int64_t batch = blockIdx.z;
+        int64_t a_off = 0, b_off = 0, c_off = 0, out_off = 0;
+
+        for (int d = p.batch_ndim - 1; d>=0; d--) {
+            int64_t dim_size = p.out_batchshape[d];
+            int64_t idx = batch % dim_size;
+            batch /= dim_size;
+
+            a_off += idx * p.a_batchstride[d];
+            b_off += idx * p.b_batchstride[d];
+            c_off += idx * p.c_batchstride[d];
+            out_off += idx * p.out_batchstride[d];
         }
-        C[row * N + col] = sum;
+
+        sA_batch_offset = a_off;
+        sB_batch_offset = b_off;
+        sC_batch_offset = c_off;
+        sOut_batch_offset = out_off;
     }
-}
-template<typename T>
-__global__ void gemm_gpu(float alpha, T* A, T* B, float beta, T* C, int M, int N, int K) {
-    // A:(M,K)   B:(K,N)   Out:(M,N)
-    const int x = blockIdx.x * 1024 + (threadIdx.x / 1024);
-    const int y = blockIdx.y * 1024 + (threadIdx.x % 1024);
 
-    if (x < M && y < N) {
-        float tmp = 0.0;
-        for (int i = 0; i < K; ++i) {
-            tmp += A[x * K + i] * B[i * N + y];
+    __syncthreads(); // block can only proceed after batch offsets calculated
+
+    // calculate pointers to current region
+    const float* A_batch = p.A + sA_batch_offset;
+    const float* B_batch = p.B + sB_batch_offset;
+    const float* C_batch = p.C + sC_batch_offset;
+    float* Out_batch = p.Out + sOut_batch_offset;
+
+    // normal SMEM tiled GEMM:
+    __shared__ float At[TILE][TILE];
+    __shared__ float Bt[TILE][TILE];
+
+    const int64_t row = static_cast<int64_t>(blockIdx.y) * TILE + threadIdx.y; // M idx
+    const int64_t col = static_cast<int64_t>(blockIdx.x) * TILE + threadIdx.x; // N idx
+
+    float acc = 0.0f;
+
+    const int64_t num_tiles = (p.K + TILE - 1) / TILE;
+
+    for (int64_t t = 0; t < num_tiles; t++) {
+        const int64_t a_col = t * TILE + threadIdx.x;
+        if (row < p.M && a_col < p.K) {
+            At[threadIdx.y][threadIdx.x] = A_batch[row * p.a_rowstride + a_col * p.a_colstride];
+        } else {
+            // out of bounds. Happens on last tile
+            At[threadIdx.y][threadIdx.x] = 0;
         }
-        C[x * N + y] = alpha * tmp + beta * C[x * N + y];
-    }
-}
 
-// https://siboehm.com/articles/22/CUDA-MMM
-template <const int BM, const int BN, const int BK, const int TM, const int TN>
-__global__ void __launch_bounds__((BM * BN) / (TM * TN), 1)
-    sgemm2DBlocktiling(int M, int N, int K, float alpha, const float *A,
-                       const float *B, float beta, float *C) {
-        const uint cRow = blockIdx.y;
-        const uint cCol = blockIdx.x;
-
-        const uint totalResultsBlocktile = BM * BN;
-        // A thread is responsible for calculating TM*TN elements in the blocktile
-        const uint numThreadsBlocktile = totalResultsBlocktile / (TM * TN);
-
-        // ResultsPerBlock / ResultsPerThread == ThreadsPerBlock
-        assert(numThreadsBlocktile == blockDim.x);
-
-        // BN/TN are the number of threads to span a column
-        const int threadCol = threadIdx.x % (BN / TN);
-        const int threadRow = threadIdx.x / (BN / TN);
-
-        // allocate space for the current blocktile in smem
-        __shared__ float As[BM * BK];
-        __shared__ float Bs[BK * BN];
-
-        // Move blocktile to beginning of A's row and B's column
-        A += cRow * BM * K;
-        B += cCol * BN;
-        C += cRow * BM * N + cCol * BN;
-
-        // calculating the indices that this thread will load into SMEM
-        const uint innerRowA = threadIdx.x / BK;
-        const uint innerColA = threadIdx.x % BK;
-        // calculates the number of rows of As that are being loaded in a single step
-        // by a single block
-        const uint strideA = numThreadsBlocktile / BK;
-        const uint innerRowB = threadIdx.x / BN;
-        const uint innerColB = threadIdx.x % BN;
-        // for both As and Bs we want each load to span the full column-width, for
-        // better GMEM coalescing (as opposed to spanning full row-width and iterating
-        // across columns)
-        const uint strideB = numThreadsBlocktile / BN;
-
-        // allocate thread-local cache for results in registerfile
-        float threadResults[TM * TN] = {0.0};
-        // register caches for As and Bs
-        float regM[TM] = {0.0};
-        float regN[TN] = {0.0};
-
-        // outer-most loop over block tiles
-        for (uint bkIdx = 0; bkIdx < K; bkIdx += BK) {
-        // populate the SMEM caches
-        for (uint loadOffset = 0; loadOffset < BM; loadOffset += strideA) {
-            As[(innerRowA + loadOffset) * BK + innerColA] =
-                A[(innerRowA + loadOffset) * K + innerColA];
+        const int64_t b_row = t * TILE + threadIdx.y;
+        if (b_row < p.K && col < p.N) {
+            Bt[threadIdx.y][threadIdx.x] = B_batch[b_row * p.b_rowstride + col * p.b_colstride];
+        } else {
+            // out of bounds. Happens on last tile
+            Bt[threadIdx.y][threadIdx.x] = 0;
         }
-        for (uint loadOffset = 0; loadOffset < BK; loadOffset += strideB) {
-            Bs[(innerRowB + loadOffset) * BN + innerColB] =
-                B[(innerRowB + loadOffset) * N + innerColB];
-        }
+
         __syncthreads();
 
-        // advance blocktile
-        A += BK;     // move BK columns to right
-        B += BK * N; // move BK rows down
 
-        // calculate per-thread results
-        for (uint dotIdx = 0; dotIdx < BK; ++dotIdx) {
-            // block into registers
-            for (uint i = 0; i < TM; ++i) {
-                regM[i] = As[(threadRow * TM + i) * BK + dotIdx];
-            }
-            for (uint i = 0; i < TN; ++i) {
-                regN[i] = Bs[dotIdx * BN + threadCol * TN + i];
-            }
-            for (uint resIdxM = 0; resIdxM < TM; ++resIdxM) {
-                for (uint resIdxN = 0; resIdxN < TN; ++resIdxN) {
-                    threadResults[resIdxM * TN + resIdxN] +=
-                        regM[resIdxM] * regN[resIdxN];
-                }
-            }
+#pragma unroll
+        for (int k = 0; k < TILE; k++) {
+            acc += At[threadIdx.y][k] * Bt[k][threadIdx.x];
         }
+
         __syncthreads();
-        }
+    }
 
-        // write out the results
-        for (uint resIdxM = 0; resIdxM < TM; ++resIdxM) {
-            for (uint resIdxN = 0; resIdxN < TN; ++resIdxN) {
-                C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN] =
-                    alpha * threadResults[resIdxM * TN + resIdxN] +
-                    beta * C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN];
-            }
+    if (row < p.M && col < p.N) {
+        float c_value = 0;
+        if (p.use_C) {
+            c_value = C_batch[row * p.c_rowstride + col * p.c_colstride];
         }
+        Out_batch[row * p.out_rowstride + col * p.out_colstride] = p.alpha * acc + p.beta * c_value;
+    }
+
 }
-__host__ Tensor matmul(Tensor& A, Tensor& B) {
+
+
+static std::vector<size_t> broadcast_strides(const Tensor& C, const std::vector<size_t>& out_shape) {
+    const size_t ndim = out_shape.size();
+    if (C.shape.size() > ndim)
+        throw std::runtime_error("broadcast_strides(): C has more dims than Out!");
+
+    std::vector<size_t> strides(ndim, 0);
+    const size_t offset = ndim - C.shape.size(); // leading dims that C doesnt have
+
+    for (size_t i = offset; i < ndim; i++) {
+        const size_t c_dim = C.shape[i - offset];
+
+        if (c_dim == out_shape[i]) { strides[i] = static_cast<size_t>(C.strides[i - offset]); }
+
+        else if (c_dim == 1) { strides[i] = 0; }
+
+        else throw std::runtime_error("broadcast_strides(): C is not broadcastable to Out.shape!");
+    }
+    return strides;
+}
+
+__host__ Tensor matmul(Tensor& A, Tensor& B, Tensor& C, float alpha, float beta) {
     check_device(A); check_device(B);
-    
-    BroadcastSet views = broadcast(A,B, 1);
+
+    const bool use_c = (beta != 0);
+    if (A.shape[A.ndim-1] != B.shape[B.ndim-2]) throw std::runtime_error("matmul(): K dim must match between tensors!");
+
+
+    BroadcastSet views = broadcast(A,B, true);
+    const size_t ndim = views.a.ndim;
+    const size_t batch_ndim = ndim-2;
+
+    const size_t M = views.a.shape[ndim-2];
+    const size_t N = views.b.shape[ndim-1];
+    const size_t K = views.a.shape[ndim-1];
 
     bool req_grad = false;
     if (A.req_grad || B.req_grad) {
         req_grad = true;
     }
 
-    int M = A.shape[0];
-    int N =B.shape[0];
-    int K = A.shape[1];
+    std::vector<size_t> out_shape = views.a.shape;
+    out_shape[ndim-1] = N;
+    Tensor Out = Tensor(out_shape, GPU, req_grad);
 
-    std::vector<size_t> shape = views.a.shape;
-    shape[views.a.ndim-1] = N;
+    const float* c_ptr = nullptr;
+    std::vector<size_t> c_strides(ndim, 0);
+    if (use_c) {
+        c_ptr = C.data();
+        c_strides = broadcast_strides(C, out_shape);
+    }
 
-    Tensor C = Tensor(shape, GPU, req_grad);
+    int batch_count = 1;
+    if (batch_ndim > MAX_BATCH_DIMS)
+        throw std::runtime_error("matmul_base(): Too many batch dimensions! Change MAX_BATCH_DIMS in matmul.cu");
 
-    const uint BK = 8;
-    const uint TM = 8;
-    const uint TN = 8;
+    params p{};
+    p.batch_ndim = static_cast<int>(batch_ndim);
+    for (size_t i = 0; i < batch_ndim; i++) {
+        p.out_batchshape[i] = static_cast<int64_t>(out_shape[i]);
+        p.a_batchstride[i] = static_cast<int64_t>(views.a.strides[i]);
+        p.b_batchstride[i] = static_cast<int64_t>(views.b.strides[i]);
+        p.c_batchstride[i] = c_strides[i];
+        p.out_batchstride[i] = static_cast<int64_t>(Out.strides[i]);
+        batch_count *= p.out_batchshape[i];
+    }
+    if (batch_count > 65535)
+        throw std::runtime_error("matmul_base(): Number of batches exceeds 65535 (gridDim.z limit)!");
 
-    const uint BM = 32;
-    const uint BN = 32;
-    dim3 threads(32, 32);
-    dim3 blocks((N + threads.x - 1) / threads.x,(M + threads.y - 1) / threads.y);
-    //
-    // sgemm2DBlocktiling<BM, BN, BK, TM, TN><<<gridDim, blockDim>>>(
-    //     A.shape[0], B.shape[1], B.shape[0],
-    //     1, A.data(), B.data(), 0, C.data()
-    // );
+    p.A = A.data(); p.B = B.data();
+    p.C = c_ptr; p.Out = Out.data();
+    p.M = M; p.N = N; p.K = K;
+    p.alpha = alpha; p.beta = beta; p.use_C = use_c;
 
-    int A0_stride = A.strides[0];
-    int B0_stride = B.strides[0];
-    matmul_lmao_gpu<float><<<blocks, threads>>>(A.data(), B.data(), C.data(), M, K, N, A0_stride, B0_stride);
+    p.a_rowstride = views.a.strides[ndim - 2]; p.a_colstride = views.a.strides[ndim - 1];
+    p.b_rowstride = views.b.strides[ndim - 2]; p.b_colstride = views.b.strides[ndim - 1];
+    p.c_rowstride = c_strides[ndim - 2]; p.c_colstride = c_strides[ndim - 1];
+    p.out_rowstride = Out.strides[ndim - 2]; p.out_colstride = Out.strides[ndim - 1];
+
+
+    dim3 block(TILE, TILE);
+    dim3 grid((N + TILE - 1) / TILE, (M + TILE - 1) / TILE, batch_count);
+
+    ndim_varshape_varstrides_general_matmul_gpu<<<grid, block>>>(p);
+
     check_cuda_errors();
-
-    return C;
+    return Out;
 }
 
-void runSgemm2DBlocktiling(int M, int N, int K, float alpha, float *A, float *B,
-                           float beta, float *C) {
-    const uint BK = 8;
-    const uint TM = 8;
-    const uint TN = 8;
-    if (M >= 128 and N >= 128) {
-        const uint BM = 128;
-        const uint BN = 128;
-        dim3 gridDim(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
-        dim3 blockDim((BM * BN) / (TM * TN));
-        sgemm2DBlocktiling<BM, BN, BK, TM, TN>
-            <<<gridDim, blockDim>>>(M, N, K, alpha, A, B, beta, C);
-    } else {
-        // this is a hacky solution to the underlying problem
-        // of not having proper bounds checking in the kernel
-        const uint BM = 32;
-        const uint BN = 32;
-        dim3 gridDim(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
-        dim3 blockDim((BM * BN) / (TM * TN));
-        sgemm2DBlocktiling<BM, BN, BK, TM, TN>
-            <<<gridDim, blockDim>>>(M, N, K, alpha, A, B, beta, C);
-    }
+__host__ Tensor matmul_without_c(Tensor& A, Tensor& B, float alpha) {
+    Tensor C = Tensor::null_tensor(); // TODO: dont do this
+    Tensor Out = matmul(A, B, C, alpha, 0);
+    return Out;
 }

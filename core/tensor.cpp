@@ -247,6 +247,10 @@ Tensor Tensor::transpose() {
 
 float Tensor::item() const {
     if (numel == 1) {
+        if (device() == GPU) {
+            Tensor x = this->to(CPU);
+            return x.data()[0];
+        }
         return data()[0];
     }
     throw std::runtime_error("item(): Cannot use item() on tensor with numel > 1!");
@@ -317,7 +321,7 @@ std::ostream& operator<<(std::ostream& os, const Tensor& x) {
 }
 
 Tensor Tensor::operator*(Tensor& other) {
-    return matmul(*this, other);
+    return elementwise_multiply(*this, other);
 }
 Tensor Tensor::operator*(float scalar) {
     return scalar_multiply(*this, scalar);
@@ -348,4 +352,7 @@ void Tensor::operator+=(float scalar) {
 }
 void Tensor::operator-=(float scalar) {
     scalar_subtract_(*this, scalar);
+}
+void Tensor::operator-=(Tensor& other) {
+    tensor_subtract_(*this, other);
 }
